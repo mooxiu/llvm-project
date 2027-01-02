@@ -139,6 +139,36 @@ public:
             b, targetOp.getLoc(), "kernel",
             FunctionType::get(&context, targetOp.getRegion().begin()->getArgumentTypes(), {}));
         b.cloneRegionBefore(targetOp.getRegion(), f.getRegion(), f.getRegion().begin());
+
+        // Remove extra argument in kernel.
+        //
+        // %38 = omp.map.info ... -> !fir.llvm_ptr<...>
+        // %39 = omp.map.info ... members(%38) -> !fir.ref<!fir.box<...>>
+        // omp.target map_entries(..., %39 -> %arg2, %38 -> %arg3, ...)
+        //
+        // We should only pass %39 instead of both of them
+        llvm::DenseSet<Value> members;
+        for (Value var : targetOp.getMapVars()) {
+          auto mapOp = var.getDefiningOp<omp::MapInfoOp>();
+          members.insert(mapOp.getMembers().begin(), mapOp.getMembers().end());
+        }
+        llvm::BitVector notPassed(f.getNumArguments());
+        auto mapArgs =
+            cast<omp::BlockArgOpenMPOpInterface>(*targetOp).getMapBlockArgs();
+        for (auto [arg, var] : llvm::zip_equal(mapArgs, targetOp.getMapVars())) {
+          // auto type = var.getDefiningOp<omp::MapInfoOp>().getMapType();
+          // preparing for future LLVM version
+          // bool isAttach = bitEnumContainsAll(type, omp::ClauseMapFlags::attach) &&
+          //                 !bitEnumContainsAll(type, omp::ClauseMapFlags::priv);
+          bool isAttach = false;
+          if (members.contains(var) || isAttach) {
+            notPassed.set(arg.getArgNumber());
+          }
+        }
+        if (failed(f.eraseArguments(notPassed))) {
+          return signalPassFailure();
+        }
+
         llvm::raw_string_ostream os(str);
         os << *f;
         f->erase();
